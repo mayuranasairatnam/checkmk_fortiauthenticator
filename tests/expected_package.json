@@ -1,0 +1,18 @@
+{
+  "name": "check_fortiauthenticator",
+  "title": "FortiAuthenticator",
+  "files": {
+    "cmk_addons_plugins": [
+      "fortiauthenticator/LICENSE",
+      "fortiauthenticator/agent_based/fortiauthenticator_authentication.py",
+      "fortiauthenticator/agent_based/fortiauthenticator_certificate.py",
+      "fortiauthenticator/agent_based/fortiauthenticator_system.py",
+      "fortiauthenticator/graphing/fortiauthenticator.py",
+      "fortiauthenticator/libexec/agent_fortiauthenticator",
+      "fortiauthenticator/rulesets/check_parameters.py",
+      "fortiauthenticator/rulesets/special_agent.py",
+      "fortiauthenticator/server_side_calls/fortiauthenticator.py"
+    ]
+  },
+  "executable": "fortiauthenticator/libexec/agent_fortiauthenticator"
+}

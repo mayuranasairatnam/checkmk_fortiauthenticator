@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""
+Checkmk special agent for FortiAuthenticator (REST API v1).
+
+Queries:
+  * GET /api/v1/systeminfo/     -> system resources, license/capacity usage, identity
+  * GET /api/v1/usercerts/      -> user certificates (for expiry monitoring)
+  * GET /api/v1/macdevices/     -> MAC address device count (capacity monitoring)
+  * GET /api/v1/tacplusclients/ -> TACACS+ client count (capacity monitoring)
+  * GET /api/v1/radiusclients/  -> RADIUS client count (capacity monitoring)
+
+Authentication is HTTP Basic Auth (webadmin user + REST API key).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import requests
+import urllib3
+
+try:  # only available when running inside a Checkmk site
+    from cmk.utils.password_store import replace_passwords
+except ImportError:  # pragma: no cover - allows standalone testing
+    replace_passwords = None  # type: ignore[assignment]
+
+PAGE_SIZE = 200
+
+
+def parse_arguments(argv: list[str]) -> argparse.Namespace:
+    """
+    Parse agent options including the optional widget token reference.
+
+    Input:
+        argv: Command-line arguments excluding the executable name.
+
+    Output:
+        argparse.Namespace containing the validated options.
+
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--address", required=True, help="Host address of the FortiAuthenticator")
+    parser.add_argument("--user", required=True, help="REST API user name")
+    credentials = parser.add_mutually_exclusive_group(required=True)
+    credentials.add_argument("--password-id", help="Checkmk password reference ID:FILE")
+    credentials.add_argument("--password-stdin", action="store_true", help="Read the REST API key from stdin")
+    credentials.add_argument("--password", help="Legacy option for the REST API key")
+    parser.add_argument("--widget-token-id", help="Checkmk password reference ID:FILE for the system widget")
+    parser.add_argument("--port", type=int, default=443, help="HTTPS port (default: 443)")
+    parser.add_argument("--timeout", type=int, default=30, help="Request timeout in seconds")
+    parser.add_argument(
+        "--no-cert-check",
+        action="store_true",
+        help="Do not verify the TLS certificate of the FortiAuthenticator",
+    )
+    parser.add_argument(
+        "--sections",
+        default="systeminfo,usercerts,macdevices,tacacsclients,radiusclients",
+        help=(
+            "Comma separated list of sections to query "
+            "(default: systeminfo,usercerts,macdevices,tacacsclients,radiusclients)"
+        ),
+    )
+    parser.add_argument("--debug", action="store_true", help="Show tracebacks on errors")
+    return parser.parse_args(argv)
+
+
+class FortiAuthenticatorAPI:
+    """
+    FortiAuthenticatorAPI for API collection and authentication.
+
+    Input:
+        args: Parsed command-line options.
+
+    Output:
+        FortiAuthenticatorAPI instance.
+
+    """
+    def __init__(self, args: argparse.Namespace) -> None:
+        """
+        Initialize the FortiAuthenticatorAPI instance.
+
+        Input:
+            args: Parsed command-line options.
+
+        Output:
+            None; initializes instance attributes for subsequent operations.
+
+        """
+        host = args.address if args.port == 443 else f"{args.address}:{args.port}"
+        self._base_url = f"https://{host}/api/v1"
+        self._timeout = args.timeout
+        self._verify = not args.no_cert_check
+        self._session = requests.Session()
+        self._session.auth = (args.user, args.password)
+        self._session.headers.update({"Accept": "application/json"})
+        self._session.verify = self._verify
+        if args.no_cert_check:
+            # REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE (set in Checkmk sites) would re-enable verification
+            self._session.trust_env = False
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        """
+        Fetch and decode an API resource.
+
+        Input:
+            path: Resource path to request.
+            params: Optional query parameters for the API request.
+
+        Output:
+            Decoded JSON response; raises when the request or response validation fails.
+
+        """
+        response = self._session.get(
+            f"{self._base_url}/{path.strip('/')}/",
+            params=params,
+            timeout=self._timeout,
+            verify=self._verify,
+        )
+        if not response.ok:
+            auth = response.headers.get("WWW-Authenticate", "")
+            raise RuntimeError(
+                f"HTTP {response.status_code} {response.reason} for "
+                f"{response.request.method} {response.url} "
+                f"[WWW-Authenticate: {auth or 'n/a'}] body={response.text[:500]!r}"
+            )
+        return response.json()
+
+    def widget_hostname(self, reference: str) -> str | None:
+        """
+        Read the hostname from the Fabric system widget using a separate bearer token.
+
+        Input:
+            reference: Checkmk password store reference in ID:FILE format.
+
+        Output:
+            Trimmed hostname or None when unavailable. Lookup and transport errors propagate.
+
+        """
+        from cmk.utils.password_store import lookup
+
+        ident, path = reference.split(":", 1)
+        token = lookup(Path(path), ident).strip()
+        if not token:
+            return None
+
+        def authorize(request):
+            """
+            Override session authentication for the widget request only.
+
+            Input:
+                request: Prepared HTTPS request for the system widget.
+
+            Output:
+                The request with its bearer authorization header set.
+
+            """
+            request.headers["Authorization"] = f"Bearer {token}"
+            return request
+
+        response = self._session.get(
+            f"{self._base_url}/fabric/widget/sysinfo",
+            params={"visualization_type": "key-value-pair"},
+            auth=authorize,
+            allow_redirects=False,
+            timeout=self._timeout,
+            verify=self._verify,
+        )
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and row.get("lang_key") == "hostname":
+                    value = row.get("value")
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+        return None
+
+    def get_all(self, path: str) -> list[dict[str, Any]]:
+        """
+        Collect every object from a paginated list endpoint.
+
+        Input:
+            path: Resource path to request.
+
+        Output:
+            List of object dictionaries across all response pages.
+
+        """
+        objects: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            payload = self.get(path, {"limit": PAGE_SIZE, "offset": offset})
+            if not isinstance(payload, dict):
+                break
+            page = payload.get("objects")
+            if page is None:
+                # Endpoint returned a single object instead of a list.
+                objects.append(payload)
+                break
+            objects.extend(page)
+            meta = payload.get("meta") or {}
+            if not meta.get("next"):
+                break
+            offset += len(page) or PAGE_SIZE
+            if not page:
+                break
+        return objects
+
+
+def _write_section(name: str, payload: Any) -> None:
+    """
+    Write one JSON section in Checkmk special agent format.
+
+    Input:
+        name: Name assigned to the object being created.
+        payload: API response payload.
+
+    Output:
+        None; writes the section header and JSON payload to standard output.
+
+    """
+    sys.stdout.write(f"<<<fortiauthenticator_{name}:sep(0)>>>\n")
+    sys.stdout.write(json.dumps(payload, default=str))
+    sys.stdout.write("\n")
+
+
+def _entry_count(payload: Any) -> int:
+    """
+    Read the entry count from a paginated API response.
+
+    Input:
+        payload: API response payload.
+
+    Output:
+        Number of entries reported by the response or derived from its objects.
+
+    """
+    if isinstance(payload, dict):
+        meta = payload.get("meta") or {}
+        if "total_count" in meta:
+            return int(meta["total_count"])
+        objects = payload.get("objects")
+        if objects is not None:
+            return len(objects)
+    if isinstance(payload, list):
+        return len(payload)
+    return 0
+
+
+def _client_count(api: FortiAuthenticatorAPI, endpoint: str) -> int:
+    payload = api.get(endpoint, {"limit": 1, "offset": 0})
+    if not isinstance(payload, dict) or not isinstance(payload.get("meta"), dict):
+        raise ValueError("Client response has no count metadata")
+    count = payload["meta"].get("total_count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError("Client response has an invalid total count")
+    return count
+
+
+def main(argv: list[str] | None = None) -> int:
+    """
+    Collect Checkmk sections and optionally enrich system information with the widget hostname.
+
+    Input:
+        argv: Command-line arguments or None to use the process arguments.
+
+    Output:
+        Process exit status. Writes sections to stdout and diagnostics to stderr. Widget failures are nonfatal.
+
+    """
+    if replace_passwords is not None:
+        replace_passwords()
+
+    args = parse_arguments(argv if argv is not None else sys.argv[1:])
+    try:
+        if args.password_id:
+            from cmk.utils.password_store import lookup
+
+            ident, path = args.password_id.split(":", 1)
+            args.password = lookup(Path(path), ident)
+        elif args.password_stdin:
+            args.password = sys.stdin.readline().rstrip("\r\n")
+        if not args.password:
+            raise ValueError("Empty API key")
+    except Exception:
+        print("FortiAuthenticator: cannot read the REST API key", file=sys.stderr)
+        return 1
+    sections = {s.strip() for s in args.sections.split(",") if s.strip()}
+    api = FortiAuthenticatorAPI(args)
+
+    exit_code = 0
+
+    if "systeminfo" in sections:
+        try:
+            system_info = api.get("systeminfo")
+            if isinstance(system_info, dict) and "objects" in system_info:
+                objects = system_info["objects"]
+                system_info = objects[0] if objects else {}
+            if args.widget_token_id and isinstance(system_info, dict) and system_info:
+                current = system_info.get("hostname") or system_info.get("host_name")
+                if str(current).strip().lower() in ("", "none", "unknown", "unavailable", "n/a", "-"):
+                    try:
+                        hostname = api.widget_hostname(args.widget_token_id)
+                    except Exception:
+                        hostname = None
+                    if hostname:
+                        system_info["hostname"] = hostname
+                    elif args.debug:
+                        sys.stderr.write("FortiAuthenticator: widget hostname unavailable\n")
+            _write_section("license", system_info)
+        except Exception as exc:  # noqa: BLE001 - one failing section must not kill the rest
+            if args.debug:
+                raise
+            sys.stderr.write(f"Error querying /systeminfo/: {exc}\n")
+            exit_code = 1
+
+    if "usercerts" in sections:
+        try:
+            _write_section("certs", api.get_all("usercerts"))
+        except Exception as exc:  # noqa: BLE001
+            if args.debug:
+                raise
+            sys.stderr.write(f"Error querying /usercerts/: {exc}\n")
+            exit_code = 1
+
+    if "macdevices" in sections:
+        try:
+            count = _entry_count(api.get("macdevices"))
+            _write_section("macdevices", {"count": count})
+        except Exception as exc:  # noqa: BLE001
+            if args.debug:
+                raise
+            sys.stderr.write(f"Error querying /macdevices/: {exc}\n")
+            exit_code = 1
+
+    if "tacacsclients" in sections:
+        try:
+            count = _client_count(api, "tacplusclients")
+            _write_section("tacacsclients", {"count": count})
+        except Exception as exc:  # noqa: BLE001
+            if args.debug:
+                raise
+            sys.stderr.write(f"Error querying /tacplusclients/: {exc}\n")
+            exit_code = 1
+
+    if "radiusclients" in sections:
+        try:
+            count = _client_count(api, "radiusclients")
+            _write_section("radiusclients", {"count": count})
+        except Exception as exc:  # noqa: BLE001
+            if args.debug:
+                raise
+            sys.stderr.write(f"Error querying /radiusclients/: {exc}\n")
+            exit_code = 1
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
